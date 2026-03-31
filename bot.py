@@ -1,31 +1,28 @@
 #!/usr/bin/env python3
 """
-Door Monitor Telegram Bot
-Установка: pip install "python-telegram-bot==22.7" "APScheduler==3.10.4"
-Запуск:    python bot.py
+Door Monitor Telegram Bot — Webhook версия для Railway
 """
 
 import json
+import os
 import asyncio
-import threading
-from http.server import HTTPServer, BaseHTTPRequestHandler
 from datetime import datetime
+from aiohttp import web
 
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import (Application, CommandHandler, MessageHandler,
                            CallbackQueryHandler, ContextTypes, filters)
 
 # ─────────────────────────────────────────────
-import os
-
-BOT_TOKEN = os.environ.get("BOT_TOKEN", "8524102445:AAHi4tA1K5h_qiVrI1s33lT9EYNJZF0_hl8")
-PASSWORD  = os.environ.get("PASSWORD", "batman")
-HTTP_PORT = int(os.environ.get("PORT", 5555))
-DATA_FILE = "users.json"
+BOT_TOKEN    = os.environ.get("BOT_TOKEN", "8524102445:AAHi4tA1K5h_qiVrI1s33lT9EYNJZF0_hl8")
+PASSWORD     = os.environ.get("PASSWORD", "batman")
+PORT         = int(os.environ.get("PORT", 8080))
+WEBHOOK_HOST = os.environ.get("WEBHOOK_HOST", "batmandoorsignal-production.up.railway.app")
+WEBHOOK_PATH = "/telegram"
+WEBHOOK_URL  = f"https://{WEBHOOK_HOST}{WEBHOOK_PATH}"
+DATA_FILE    = "users.json"
 # ─────────────────────────────────────────────
 
-event_queue: asyncio.Queue = None  # события от NodeMCU
-loop_ref: asyncio.AbstractEventLoop = None
 app_ref: Application = None
 
 # ── Хранилище ────────────────────────────────
@@ -63,38 +60,27 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = update.effective_chat.id
     name    = update.effective_user.first_name or ""
     user    = get_user(chat_id, name)
-
     if user["auth"]:
         kb, status = main_keyboard(user["notify"])
-        await update.message.reply_text(
-            f"👋 Привет, {name}!\n\n{status}",
-            reply_markup=kb, parse_mode="HTML"
-        )
+        await update.message.reply_text(f"👋 Привет, {name}!\n\n{status}", reply_markup=kb, parse_mode="HTML")
     else:
-        await update.message.reply_text(
-            "🔐 <b>Доступ закрыт</b>\n\nВведи пароль:", parse_mode="HTML"
-        )
+        await update.message.reply_text("🔐 <b>Доступ закрыт</b>\n\nВведи пароль:", parse_mode="HTML")
 
 async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = update.effective_chat.id
     name    = update.effective_user.first_name or ""
     user    = get_user(chat_id, name)
     text    = update.message.text.strip()
-
     if user["auth"]:
         kb, status = main_keyboard(user["notify"])
         await update.message.reply_text(status, reply_markup=kb, parse_mode="HTML")
         return
-
     if text == PASSWORD:
         users[str(chat_id)]["auth"] = True
         users[str(chat_id)]["name"] = name
         save_users()
         kb, status = main_keyboard(False)
-        await update.message.reply_text(
-            f"✅ <b>Доступ активирован!</b>\n\n{status}",
-            reply_markup=kb, parse_mode="HTML"
-        )
+        await update.message.reply_text(f"✅ <b>Доступ активирован!</b>\n\n{status}", reply_markup=kb, parse_mode="HTML")
         print(f"[AUTH] {name} ({chat_id})")
     else:
         await update.message.reply_text("❌ Неверный пароль. Попробуй ещё раз:")
@@ -103,11 +89,9 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query   = update.callback_query
     chat_id = query.message.chat_id
     user    = get_user(chat_id)
-
     if not user["auth"]:
         await query.answer("Сначала введи пароль")
         return
-
     if query.data == "notify_on":
         users[str(chat_id)]["notify"] = True
         save_users()
@@ -115,7 +99,6 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         kb, status = main_keyboard(True)
         await query.edit_message_text(f"✅ Готово!\n\n{status}", reply_markup=kb, parse_mode="HTML")
         print(f"[NOTIFY ON] {user.get('name', chat_id)}")
-
     elif query.data == "notify_off":
         users[str(chat_id)]["notify"] = False
         save_users()
@@ -136,86 +119,77 @@ async def broadcast(text: str):
                 print(f"[TG ERR] {uid}: {e}")
     print(f"[TG] Отправлено {sent} польз.")
 
-# ── Обработчик очереди событий от NodeMCU ────
+# ── HTTP обработчики ─────────────────────────
 MESSAGES = {
     "open":  "🚪 <b>ДВЕРЬ ОТКРЫТА</b>",
     "close": "🔒 <b>ДВЕРЬ ЗАКРЫТА</b>",
     "start": "🟢 <b>Монитор подключён</b>",
 }
 
-async def process_queue():
-    while True:
-        text = await event_queue.get()
-        await broadcast(text)
+async def handle_nodemcu(request: web.Request) -> web.Response:
+    try:
+        data  = await request.json()
+        event = data.get("event", "")
+        dist  = data.get("dist", 0)
+        now   = datetime.now().strftime("%H:%M:%S")
 
-# ── HTTP сервер для NodeMCU ──────────────────
-class NodeMCUHandler(BaseHTTPRequestHandler):
-    def do_POST(self):
-        try:
-            length = int(self.headers.get("Content-Length", 0))
-            body   = self.rfile.read(length).decode("utf-8")
-            data   = json.loads(body)
+        text = MESSAGES.get(event, f"📡 {event}")
+        if event in ("open", "close"):
+            text += f"\n📏 Расстояние: <b>{dist:.1f} см</b>"
+        text += f"\n🕐 {now}"
 
-            event = data.get("event", "")
-            dist  = data.get("dist", 0)
-            now   = datetime.now().strftime("%H:%M:%S")
+        print(f"[NodeMCU] {event}  {dist:.1f} см")
+        asyncio.create_task(broadcast(text))
+        return web.Response(text="OK")
+    except Exception as e:
+        print(f"[ERR] {e}")
+        return web.Response(status=500)
 
-            text = MESSAGES.get(event, f"📡 {event}")
-            if event in ("open", "close"):
-                text += f"\n📏 Расстояние: <b>{dist:.1f} см</b>"
-            text += f"\n🕐 {now}"
+async def handle_telegram_webhook(request: web.Request) -> web.Response:
+    try:
+        data   = await request.json()
+        update = Update.de_json(data, app_ref.bot)
+        await app_ref.process_update(update)
+        return web.Response(text="OK")
+    except Exception as e:
+        print(f"[WEBHOOK ERR] {e}")
+        return web.Response(status=500)
 
-            print(f"[NodeMCU] {event}  {dist:.1f} см")
-
-            if loop_ref and event_queue:
-                loop_ref.call_soon_threadsafe(event_queue.put_nowait, text)
-
-            self.send_response(200)
-            self.end_headers()
-            self.wfile.write(b"OK")
-
-        except Exception as e:
-            print(f"[HTTP ERR] {e}")
-            self.send_response(500)
-            self.end_headers()
-
-    def log_message(self, format, *args):
-        pass
-
-def run_http():
-    server = HTTPServer(("0.0.0.0", HTTP_PORT), NodeMCUHandler)
-    print(f"[HTTP] Слушаю порт {HTTP_PORT}")
-    server.serve_forever()
-
-# ── post_init — вызывается внутри event loop ─
-async def post_init(application: Application):
-    global event_queue, loop_ref, app_ref
-    event_queue = asyncio.Queue()
-    loop_ref    = asyncio.get_running_loop()
-    app_ref     = application
-    asyncio.create_task(process_queue())
-    print("[ASYNC] Очередь событий запущена")
+async def handle_health(request: web.Request) -> web.Response:
+    return web.Response(text="OK")
 
 # ── Запуск ───────────────────────────────────
-if __name__ == "__main__":
-    print("=" * 40)
-    print("  Door Monitor Bot")
-    print(f"  Пароль: {PASSWORD}")
-    print(f"  HTTP порт: {HTTP_PORT}")
-    print(f"  Пользователей в базе: {len(users)}")
-    print("=" * 40)
+async def main():
+    global app_ref
 
-    threading.Thread(target=run_http, daemon=True).start()
-
-    app = (
-        Application.builder()
-        .token(BOT_TOKEN)
-        .post_init(post_init)
-        .build()
-    )
+    app = Application.builder().token(BOT_TOKEN).updater(None).build()
+    app_ref = app
 
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CallbackQueryHandler(handle_callback))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
 
-    app.run_polling(drop_pending_updates=True)
+    await app.initialize()
+    await app.bot.set_webhook(WEBHOOK_URL)
+    await app.start()
+
+    print(f"[WEBHOOK] {WEBHOOK_URL}")
+
+    # aiohttp сервер
+    web_app = web.Application()
+    web_app.router.add_post(WEBHOOK_PATH, handle_telegram_webhook)
+    web_app.router.add_post("/event", handle_nodemcu)
+    web_app.router.add_get("/", handle_health)
+
+    runner = web.AppRunner(web_app)
+    await runner.setup()
+    site = web.TCPSite(runner, "0.0.0.0", PORT)
+    await site.start()
+
+    print(f"[HTTP] Слушаю порт {PORT}")
+    print(f"[BOT] Запущен. Пароль: {PASSWORD}")
+
+    await asyncio.Event().wait()  # держим процесс живым
+
+if __name__ == "__main__":
+    asyncio.run(main())
