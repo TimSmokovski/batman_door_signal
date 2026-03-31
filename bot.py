@@ -41,18 +41,22 @@ users = load_users()
 def get_user(chat_id, name=""):
     uid = str(chat_id)
     if uid not in users:
-        users[uid] = {"auth": False, "notify": False, "name": name}
+        users[uid] = {"auth": False, "alarm": False, "name": name}
+        save_users()
+    # миграция старых записей
+    if "notify" in users[uid] and "alarm" not in users[uid]:
+        users[uid]["alarm"] = users[uid].pop("notify")
         save_users()
     return users[uid]
 
 # ── Клавиатура ───────────────────────────────
-def main_keyboard(notify_on: bool):
-    if notify_on:
-        btn    = InlineKeyboardButton("🔕 Выключить уведомления", callback_data="notify_off")
-        status = "🔔 Уведомления: <b>включены</b>"
+def main_keyboard(alarm_on: bool):
+    if alarm_on:
+        btn    = InlineKeyboardButton("🔴 Выключить сигнализацию", callback_data="alarm_off")
+        status = "🟢 Сигнализация: <b>включена</b>"
     else:
-        btn    = InlineKeyboardButton("🔔 Включить уведомления", callback_data="notify_on")
-        status = "🔕 Уведомления: <b>выключены</b>"
+        btn    = InlineKeyboardButton("🟢 Включить сигнализацию", callback_data="alarm_on")
+        status = "🔴 Сигнализация: <b>выключена</b>"
     return InlineKeyboardMarkup([[btn]]), status
 
 # ── Telegram хендлеры ────────────────────────
@@ -61,7 +65,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     name    = update.effective_user.first_name or ""
     user    = get_user(chat_id, name)
     if user["auth"]:
-        kb, status = main_keyboard(user["notify"])
+        kb, status = main_keyboard(user.get("alarm", False))
         await update.message.reply_text(f"👋 Привет, {name}!\n\n{status}", reply_markup=kb, parse_mode="HTML")
     else:
         await update.message.reply_text("🔐 <b>Доступ закрыт</b>\n\nВведи пароль:", parse_mode="HTML")
@@ -72,7 +76,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user    = get_user(chat_id, name)
     text    = update.message.text.strip()
     if user["auth"]:
-        kb, status = main_keyboard(user["notify"])
+        kb, status = main_keyboard(user.get("alarm", False))
         await update.message.reply_text(status, reply_markup=kb, parse_mode="HTML")
         return
     if text == PASSWORD:
@@ -92,26 +96,26 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not user["auth"]:
         await query.answer("Сначала введи пароль")
         return
-    if query.data == "notify_on":
-        users[str(chat_id)]["notify"] = True
+    if query.data == "alarm_on":
+        users[str(chat_id)]["alarm"] = True
         save_users()
-        await query.answer("Уведомления включены ✓")
+        await query.answer("Сигнализация включена ✓")
         kb, status = main_keyboard(True)
         await query.edit_message_text(f"✅ Готово!\n\n{status}", reply_markup=kb, parse_mode="HTML")
-        print(f"[NOTIFY ON] {user.get('name', chat_id)}")
-    elif query.data == "notify_off":
-        users[str(chat_id)]["notify"] = False
+        print(f"[ALARM ON] {user.get('name', chat_id)}")
+    elif query.data == "alarm_off":
+        users[str(chat_id)]["alarm"] = False
         save_users()
-        await query.answer("Уведомления выключены")
+        await query.answer("Сигнализация выключена")
         kb, status = main_keyboard(False)
-        await query.edit_message_text(f"🔕 Готово!\n\n{status}", reply_markup=kb, parse_mode="HTML")
-        print(f"[NOTIFY OFF] {user.get('name', chat_id)}")
+        await query.edit_message_text(f"🔴 Готово!\n\n{status}", reply_markup=kb, parse_mode="HTML")
+        print(f"[ALARM OFF] {user.get('name', chat_id)}")
 
 # ── Рассылка ─────────────────────────────────
 async def broadcast(text: str):
     sent = 0
     for uid, udata in list(users.items()):
-        if udata.get("auth") and udata.get("notify"):
+        if udata.get("auth") and udata.get("alarm"):
             try:
                 await app_ref.bot.send_message(chat_id=int(uid), text=text, parse_mode="HTML")
                 sent += 1
